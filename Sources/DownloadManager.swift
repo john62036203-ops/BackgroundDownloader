@@ -4,7 +4,7 @@ import Combine
 /// 單一下載項目的狀態
 struct DownloadItem: Identifiable, Codable, Equatable {
     enum Status: String, Codable {
-        case queued, downloading, paused, completed, failed
+        case queued, downloading, paused, verifying, completed, failed
     }
 
     let id: UUID
@@ -22,9 +22,11 @@ struct DownloadItem: Identifiable, Codable, Equatable {
     var htmlRetries: Int?
     /// 從內建瀏覽器攔截到的下載要帶的 header（Cookie、Referer、User-Agent）
     var headers: [String: String]?
+    var retryCount: Int?
+    var verificationProgress: Double?
 
     var progress: Double {
-        totalBytes > 0 ? Double(bytesWritten) / Double(totalBytes) : 0
+        status == .verifying ? (verificationProgress ?? 0) : (totalBytes > 0 ? min(1, max(0, Double(bytesWritten) / Double(totalBytes))) : 0)
     }
 
     init(url: URL) {
@@ -44,6 +46,12 @@ final class DownloadManager: NSObject, ObservableObject {
     static let sessionIdentifier = "com.john62036203.backgrounddownloader.session"
 
     @Published private(set) var items: [DownloadItem] = []
+    // Only this array is mutated on stateQueue; UI receives immutable snapshots.
+    private var stateItems: [DownloadItem] = []
+    private let verificationQueue = DispatchQueue(label: "DownloadManager.verify", qos: .utility)
+    private var verifyingIDs = Set<UUID>()
+    private var pauseRequested = Set<UUID>()
+    private let maxAutomaticRetries = 5
 
     /// 由 AppDelegate 在 handleEventsForBackgroundURLSession 傳入
     var backgroundCompletionHandler: (() -> Void)?
@@ -53,7 +61,8 @@ final class DownloadManager: NSObject, ObservableObject {
         config.isDiscretionary = false          // 不要等系統「方便」時才下載
         config.sessionSendsLaunchEvents = true   // App 被殺後，下載完成仍會喚醒 App
         config.allowsCellularAccess = true
-        config.timeoutIntervalForResource = 60 * 60 * 24 // 最多嘗試一天
+        config.timeoutIntervalForRequest = 120
+        config.timeoutIntervalForResource = 60 * 60 * 24 * 7 // 大檔案允許較長連線期限
         return URLSession(configuration: config, delegate: self, delegateQueue: nil)
     }()
 
@@ -86,20 +95,21 @@ final class DownloadManager: NSObject, ObservableObject {
     private var progressPublishPending = false
     private var lastProgressPublish = Date.distantPast
     private let progressInterval: TimeInterval = 0.5
+    private var lastProgressSave = Date.distantPast
 
     /// 進度更新只送 UI、不寫磁碟，而且最多每 0.25 秒一次（必須在 stateQueue 上呼叫）
     private func publishProgressThrottled() {
         let now = Date()
         if now.timeIntervalSince(lastProgressPublish) >= progressInterval {
             lastProgressPublish = now
-            let snapshot = items
+            let snapshot = stateItems
             DispatchQueue.main.async { self.items = snapshot }
         } else if !progressPublishPending {
             progressPublishPending = true
             stateQueue.asyncAfter(deadline: .now() + progressInterval) {
                 self.progressPublishPending = false
                 self.lastProgressPublish = Date()
-                let snapshot = self.items
+                let snapshot = self.stateItems
                 DispatchQueue.main.async { self.items = snapshot }
             }
         }
@@ -204,6 +214,10 @@ final class DownloadManager: NSObject, ObservableObject {
         supportDirectory.appendingPathComponent("\(id.uuidString).resume")
     }
 
+    private func pendingURL(for id: UUID) -> URL {
+        supportDirectory.appendingPathComponent("\(id.uuidString).pending")
+    }
+
     /// 下載完成的檔案存放在 Documents，使用者可透過「檔案」App 看到
     var documentsDirectory: URL {
         fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -228,20 +242,39 @@ final class DownloadManager: NSObject, ObservableObject {
             self.stateQueue.async {
                 var running = Set<Int>()
                 for task in tasks {
-                    if let index = self.items.firstIndex(where: { $0.status != .completed && self.task(task, matches: $0) }) {
-                        self.items[index].taskIdentifier = task.taskIdentifier
-                        self.items[index].status = .downloading
+                    let id = task.taskDescription.flatMap(UUID.init(uuidString:))
+                    if let index = self.stateItems.firstIndex(where: {
+                        ($0.status == .downloading || $0.status == .queued || $0.status == .paused) &&
+                        (id == $0.id || (id == nil && $0.taskIdentifier == task.taskIdentifier))
+                    }) {
+                        if let existing = self.stateItems[index].taskIdentifier,
+                           existing != task.taskIdentifier,
+                           tasks.contains(where: { $0.taskIdentifier == existing }) {
+                            task.cancel()
+                            continue
+                        }
+                        self.stateItems[index].taskIdentifier = task.taskIdentifier
                         running.insert(task.taskIdentifier)
-                        if task.state == .suspended { task.resume() }
+                        if self.stateItems[index].status != .paused {
+                            self.stateItems[index].status = .downloading
+                            if task.state == .suspended { task.resume() }
+                        }
                     }
                 }
-                // 曾經標記為 downloading 但系統裡已經沒有對應 task 的項目 → 嘗試用 resumeData 續傳
-                for index in self.items.indices where self.items[index].status == .downloading {
-                    if let tid = self.items[index].taskIdentifier, running.contains(tid) { continue }
-                    self.items[index].taskIdentifier = nil
-                    self.items[index].status = .paused
-                    let id = self.items[index].id
-                    DispatchQueue.main.async { self.resume(id: id) }
+                for index in self.stateItems.indices {
+                    let id = self.stateItems[index].id
+                    if self.stateItems[index].status == .verifying {
+                        self.verifyPending(id: id)
+                    } else if self.stateItems[index].status == .downloading || self.stateItems[index].status == .queued {
+                        if let tid = self.stateItems[index].taskIdentifier, running.contains(tid) { continue }
+                        self.stateItems[index].taskIdentifier = nil
+                        self.stateItems[index].status = .paused
+                        if self.hasResumeData(id) {
+                            self.startAttempt(index: index, allowRestart: false)
+                        } else {
+                            self.stateItems[index].errorMessage = "系統未保留續傳資料，需手動重新下載"
+                        }
+                    }
                 }
                 self.publish()
             }
@@ -256,7 +289,7 @@ final class DownloadManager: NSObject, ObservableObject {
         item.headers = headers
         if let name = suggestedName, !name.isEmpty { item.fileName = Self.sanitize(name) }
         stateQueue.async {
-            self.items.insert(item, at: 0)
+            self.stateItems.insert(item, at: 0)
             self.publish()
         }
         start(item: item)
@@ -274,7 +307,7 @@ final class DownloadManager: NSObject, ObservableObject {
               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return }
         let item = DownloadItem(url: url)
         stateQueue.async {
-            self.items.append(item)
+            self.stateItems.append(item)
             self.publish()
         }
         start(item: item)
@@ -282,55 +315,107 @@ final class DownloadManager: NSObject, ObservableObject {
 
     func pause(id: UUID) {
         stateQueue.async {
-            guard let index = self.items.firstIndex(where: { $0.id == id }),
-                  let tid = self.items[index].taskIdentifier else { return }
-            self.session.getAllTasks { tasks in
-                guard let task = tasks.first(where: { $0.taskIdentifier == tid }) as? URLSessionDownloadTask else { return }
-                // cancel(byProducingResumeData:) 會在 didCompleteWithError 給我們 resumeData
-                task.cancel { _ in }
-            }
-            self.items[index].status = .paused
+            guard let index = self.stateItems.firstIndex(where: { $0.id == id }),
+                  let tid = self.stateItems[index].taskIdentifier,
+                  self.stateItems[index].status == .downloading else { return }
+            self.pauseRequested.insert(id)
+            self.stateItems[index].status = .paused
+            self.stateItems[index].speed = nil
             self.publish()
+            self.session.getAllTasks { tasks in
+                guard let task = tasks.first(where: { $0.taskIdentifier == tid }) else { return }
+                self.stateQueue.async {
+                    if let current = self.stateItems.first(where: { $0.id == id }),
+                       current.taskIdentifier == tid, current.status == .paused {
+                        if task.state != .suspended { task.suspend() }
+                    }
+                }
+            }
         }
     }
 
     func resume(id: UUID) {
         stateQueue.async {
-            guard let index = self.items.firstIndex(where: { $0.id == id }) else { return }
-            let item = self.items[index]
+            guard let index = self.stateItems.firstIndex(where: { $0.id == id }) else { return }
+            let item = self.stateItems[index]
             guard item.status == .paused || item.status == .failed else { return }
-
-            let task: URLSessionDownloadTask
-            if let data = try? Data(contentsOf: self.resumeDataURL(for: id)), !data.isEmpty {
-                task = self.session.downloadTask(withResumeData: data)
+            self.pauseRequested.remove(id)
+            if let tid = item.taskIdentifier {
+                self.stateItems[index].status = .downloading
+                self.stateItems[index].errorMessage = nil
+                self.publish()
+                self.session.getAllTasks { tasks in
+                    self.stateQueue.async {
+                        guard let i = self.stateItems.firstIndex(where: { $0.id == id }),
+                              self.stateItems[i].taskIdentifier == tid,
+                              self.stateItems[i].status == .downloading else { return }
+                        if let task = tasks.first(where: { $0.taskIdentifier == tid }) {
+                            if task.state == .suspended { task.resume() }
+                        } else {
+                            self.stateItems[i].taskIdentifier = nil
+                            self.startAttempt(index: i, allowRestart: true)
+                        }
+                    }
+                }
             } else {
-                task = self.session.downloadTask(with: self.request(for: item))
+                self.stateItems[index].retryCount = 0
+                self.stateItems[index].htmlRetries = 0
+                self.startAttempt(index: index, allowRestart: true)
             }
-            task.taskDescription = id.uuidString
-            task.resume()
-
-            self.items[index].taskIdentifier = task.taskIdentifier
-            self.items[index].status = .downloading
-            self.items[index].errorMessage = nil
-            self.items[index].htmlRetries = 0
-            self.publish()
         }
+    }
+
+    private func hasResumeData(_ id: UUID) -> Bool {
+        guard let data = try? Data(contentsOf: resumeDataURL(for: id)) else { return false }
+        return !data.isEmpty
+    }
+
+    private func startAttempt(index: Int, allowRestart: Bool, delay: TimeInterval = 0) {
+        let item = stateItems[index]
+        let task: URLSessionDownloadTask
+        if let data = try? Data(contentsOf: resumeDataURL(for: item.id)), !data.isEmpty {
+            task = session.downloadTask(withResumeData: data)
+            try? fileManager.removeItem(at: resumeDataURL(for: item.id))
+        } else {
+            guard allowRestart || item.bytesWritten == 0 else {
+                stateItems[index].status = .failed
+                stateItems[index].errorMessage = "無可用續傳資料，需手動重新下載"
+                publish()
+                return
+            }
+            try? fileManager.removeItem(at: pendingURL(for: item.id))
+            stateItems[index].bytesWritten = 0
+            stateItems[index].totalBytes = 0
+            task = session.downloadTask(with: request(for: item))
+        }
+        task.taskDescription = item.id.uuidString
+        if delay > 0 { task.earliestBeginDate = Date().addingTimeInterval(delay) }
+        stateItems[index].taskIdentifier = task.taskIdentifier
+        stateItems[index].status = .downloading
+        stateItems[index].errorMessage = nil
+        stateItems[index].speed = nil
+        speedSamples[item.id] = nil
+        pauseRequested.remove(item.id)
+        publish()
+        task.resume()
     }
 
     func remove(id: UUID) {
         stateQueue.async {
-            guard let index = self.items.firstIndex(where: { $0.id == id }) else { return }
-            let item = self.items[index]
+            guard let index = self.stateItems.firstIndex(where: { $0.id == id }) else { return }
+            let item = self.stateItems[index]
             if let tid = item.taskIdentifier {
                 self.session.getAllTasks { tasks in
                     tasks.first(where: { $0.taskIdentifier == tid })?.cancel()
                 }
             }
             try? self.fileManager.removeItem(at: self.resumeDataURL(for: id))
+            try? self.fileManager.removeItem(at: self.pendingURL(for: id))
+            self.pauseRequested.remove(id)
             if item.status == .completed {
                 try? self.fileManager.removeItem(at: self.fileURL(for: item))
             }
-            self.items.remove(at: index)
+            self.stateItems.remove(at: index)
             self.publish()
         }
     }
@@ -339,27 +424,17 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private func start(item: DownloadItem) {
         stateQueue.async {
-            let task = self.session.downloadTask(with: self.request(for: item))
-            task.taskDescription = item.id.uuidString
-            task.resume()
-            if let index = self.items.firstIndex(where: { $0.id == item.id }) {
-                self.items[index].taskIdentifier = task.taskIdentifier
-                self.items[index].status = .downloading
-            }
-            self.publish()
+            guard let index = self.stateItems.firstIndex(where: { $0.id == item.id }) else { return }
+            self.startAttempt(index: index, allowRestart: true)
         }
     }
 
     private func itemIndex(for task: URLSessionTask) -> Int? {
-        if let desc = task.taskDescription, let id = UUID(uuidString: desc),
-           let index = items.firstIndex(where: { $0.id == id }) {
-            return index
+        // Ignore callbacks from a previous attempt with the same UUID.
+        stateItems.firstIndex {
+            $0.taskIdentifier == task.taskIdentifier &&
+            (task.taskDescription == nil || task.taskDescription == $0.id.uuidString)
         }
-        if let index = items.firstIndex(where: { $0.taskIdentifier == task.taskIdentifier }) {
-            return index
-        }
-        // App 被重啟後 taskDescription 可能遺失，用 URL 比對
-        return items.firstIndex(where: { $0.status != .completed && self.task(task, matches: $0) })
     }
 
     // MARK: - 檔名 / 類型判斷
@@ -538,15 +613,15 @@ final class DownloadManager: NSObject, ObservableObject {
         let cleaned = Self.sanitize(newName.trimmingCharacters(in: .whitespacesAndNewlines))
         guard !cleaned.isEmpty else { return }
         stateQueue.async {
-            guard let index = self.items.firstIndex(where: { $0.id == id }) else { return }
-            let item = self.items[index]
+            guard let index = self.stateItems.firstIndex(where: { $0.id == id }) else { return }
+            let item = self.stateItems[index]
             if item.status == .completed {
                 let from = self.fileURL(for: item)
                 let to = self.uniqueDestination(for: cleaned)
                 guard (try? self.fileManager.moveItem(at: from, to: to)) != nil else { return }
-                self.items[index].fileName = to.lastPathComponent
+                self.stateItems[index].fileName = to.lastPathComponent
             } else {
-                self.items[index].fileName = cleaned
+                self.stateItems[index].fileName = cleaned
             }
             self.publish()
         }
@@ -565,17 +640,56 @@ final class DownloadManager: NSObject, ObservableObject {
         return candidate
     }
 
+    // MARK: - ZIP integrity (no extraction, bounded memory)
+    private func verifyPending(id: UUID) {
+        guard verifyingIDs.insert(id).inserted else { return }
+        let url = pendingURL(for: id)
+        verificationQueue.async {
+            var result: Result<Void, Error>
+            do {
+                try DownloadIntegrity.verifyZIP(url: url) { fraction in
+                    self.stateQueue.async {
+                        guard let i = self.stateItems.firstIndex(where: { $0.id == id && $0.status == .verifying }) else { return }
+                        self.stateItems[i].verificationProgress = fraction
+                        self.publishProgressThrottled()
+                    }
+                }
+                result = .success(())
+            } catch { result = .failure(error) }
+            self.stateQueue.async {
+                self.verifyingIDs.remove(id)
+                guard let i = self.stateItems.firstIndex(where: { $0.id == id && $0.status == .verifying }) else { return }
+                do {
+                    try result.get()
+                    let destination = self.uniqueDestination(for: self.stateItems[i].fileName)
+                    try self.fileManager.moveItem(at: url, to: destination)
+                    self.stateItems[i].fileName = destination.lastPathComponent
+                    self.stateItems[i].status = .completed
+                    self.stateItems[i].verificationProgress = 1
+                    self.stateItems[i].errorMessage = nil
+                } catch {
+                    // Keep damaged/incomplete archive in staging for diagnosis.
+                    // It must never be marked completed or offered as a valid ZIP.
+                    self.stateItems[i].status = .failed
+                    self.stateItems[i].errorMessage = "ZIP 驗證失敗：\(error.localizedDescription)"
+                }
+                self.publish()
+            }
+        }
+    }
+
     // MARK: - 持久化
 
     private func loadState() {
         guard let data = try? Data(contentsOf: stateFileURL),
               let saved = try? JSONDecoder().decode([DownloadItem].self, from: data) else { return }
+        stateItems = saved
         items = saved
     }
 
     /// 寫入磁碟並通知 UI（必須在 stateQueue 上呼叫）
     private func publish() {
-        let snapshot = items
+        let snapshot = stateItems
         if let data = try? JSONEncoder().encode(snapshot) {
             try? data.write(to: stateFileURL, options: .atomic)
         }
@@ -591,25 +705,29 @@ extension DownloadManager: URLSessionDownloadDelegate {
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
         stateQueue.async {
-            guard let index = self.itemIndex(for: downloadTask) else { return }
-            let id = self.items[index].id
+            guard let index = self.itemIndex(for: downloadTask), self.stateItems[index].status != .paused else { return }
+            let id = self.stateItems[index].id
             let now = Date()
             if let last = self.speedSamples[id] {
                 let dt = now.timeIntervalSince(last.time)
                 if dt >= 1 {
                     let instant = Double(totalBytesWritten - last.bytes) / dt
-                    let prev = self.items[index].speed ?? instant
-                    self.items[index].speed = max(0, prev * 0.6 + instant * 0.4)
+                    let prev = self.stateItems[index].speed ?? instant
+                    self.stateItems[index].speed = max(0, prev * 0.6 + instant * 0.4)
                     self.speedSamples[id] = (now, totalBytesWritten)
                 }
             } else {
                 self.speedSamples[id] = (now, totalBytesWritten)
             }
-            self.items[index].bytesWritten = totalBytesWritten
-            self.items[index].totalBytes = totalBytesExpectedToWrite
-            self.items[index].status = .downloading
-            self.items[index].taskIdentifier = downloadTask.taskIdentifier
-            self.publishProgressThrottled()
+            if self.stateItems[index].status == .paused { return }
+            self.stateItems[index].bytesWritten = max(0, totalBytesWritten)
+            if totalBytesExpectedToWrite > 0 { self.stateItems[index].totalBytes = totalBytesExpectedToWrite }
+            self.stateItems[index].status = .downloading
+            self.stateItems[index].taskIdentifier = downloadTask.taskIdentifier
+            if now.timeIntervalSince(self.lastProgressSave) >= 5 {
+                self.lastProgressSave = now
+                self.publish()
+            } else { self.publishProgressThrottled() }
         }
     }
 
@@ -617,8 +735,9 @@ extension DownloadManager: URLSessionDownloadDelegate {
                     didResumeAtOffset fileOffset: Int64, expectedTotalBytes: Int64) {
         stateQueue.async {
             guard let index = self.itemIndex(for: downloadTask) else { return }
-            self.items[index].bytesWritten = fileOffset
-            self.items[index].totalBytes = expectedTotalBytes
+            self.speedSamples[self.stateItems[index].id] = nil
+            self.stateItems[index].bytesWritten = max(0, fileOffset)
+            if expectedTotalBytes > 0 { self.stateItems[index].totalBytes = expectedTotalBytes }
             self.publish()
         }
     }
@@ -633,7 +752,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
 
         stateQueue.sync {
             guard let index = self.itemIndex(for: downloadTask) else { return }
-            itemID = self.items[index].id
+            itemID = self.stateItems[index].id
 
             // HTTP 4xx/5xx 代表伺服器拒絕了，存下來的只是錯誤頁，不算成功
             if let http = downloadTask.response as? HTTPURLResponse, http.statusCode >= 400 {
@@ -652,26 +771,26 @@ extension DownloadManager: URLSessionDownloadDelegate {
             // 伺服器回傳的是網頁（例如 Google Drive 警告頁、登入頁），不是檔案 → 當成失敗
             let http = downloadTask.response as? HTTPURLResponse
             let mime = (http?.mimeType ?? "").lowercased()
-            let requested = downloadTask.originalRequest?.url ?? self.items[index].url
-            let wantsHTML = ["html", "htm"].contains(self.items[index].url.pathExtension.lowercased())
+            let requested = downloadTask.originalRequest?.url ?? self.stateItems[index].url
+            let wantsHTML = ["html", "htm"].contains(self.stateItems[index].url.pathExtension.lowercased())
             if !wantsHTML && (mime == "text/html" || Self.looksLikeHTML(location)) {
                 let html = Self.readText(location, limit: 512 * 1024)
                 let isDrive = Self.isGoogleDrive(requested) || Self.isGoogleDrive(downloadTask.currentRequest?.url)
-                let tries = self.items[index].htmlRetries ?? 0
+                let tries = self.stateItems[index].htmlRetries ?? 0
 
                 // Google Drive 的「仍要下載」確認頁：照網頁表單（含 uuid 等隱藏欄位）自動重送
                 if isDrive, tries < 2, let formURL = Self.downloadFormURL(in: html, base: downloadTask.currentRequest?.url) {
                     var formRequest = URLRequest(url: formURL)
                     GoogleAuth.authorize(&formRequest)
                     let task = self.session.downloadTask(with: formRequest)
-                    task.taskDescription = self.items[index].id.uuidString
-                    task.resume()
-                    self.items[index].htmlRetries = tries + 1
-                    self.items[index].taskIdentifier = task.taskIdentifier
-                    self.items[index].status = .downloading
-                    self.items[index].bytesWritten = 0
-                    self.items[index].totalBytes = 0
+                    task.taskDescription = self.stateItems[index].id.uuidString
+                    self.stateItems[index].htmlRetries = tries + 1
+                    self.stateItems[index].taskIdentifier = task.taskIdentifier
+                    self.stateItems[index].status = .downloading
+                    self.stateItems[index].bytesWritten = 0
+                    self.stateItems[index].totalBytes = 0
                     self.publish()
+                    task.resume()
                     restarted = true
                     return
                 }
@@ -693,12 +812,35 @@ extension DownloadManager: URLSessionDownloadDelegate {
             }
 
             let fileName = self.resolveFileName(
-                urlFileName: self.items[index].fileName,
+                urlFileName: self.stateItems[index].fileName,
                 response: downloadTask.response as? HTTPURLResponse,
                 fileAt: location
             )
-            let dest = self.uniqueDestination(for: fileName)
             do {
+                let attributes = try self.fileManager.attributesOfItem(atPath: location.path)
+                guard let size = (attributes[.size] as? NSNumber)?.int64Value, size >= 0 else {
+                    throw NSError(domain: "Download", code: 1, userInfo: [NSLocalizedDescriptionKey: "無法取得下載檔案大小"])
+                }
+                try DownloadIntegrity.checkLength(http, actual: size)
+                let isZip = (fileName as NSString).pathExtension.lowercased() == "zip" ||
+                            Self.sniffExtension(of: location) == "zip"
+                if isZip {
+                    let pending = self.pendingURL(for: self.stateItems[index].id)
+                    try self.fileManager.moveItem(at: location, to: pending)
+                    self.stateItems[index].fileName = Self.sanitize(fileName)
+                    self.stateItems[index].status = .verifying
+                    self.stateItems[index].verificationProgress = 0
+                    self.stateItems[index].totalBytes = size
+                    self.stateItems[index].bytesWritten = size
+                    self.stateItems[index].taskIdentifier = nil
+                    self.stateItems[index].speed = nil
+                    try? self.fileManager.removeItem(at: self.resumeDataURL(for: self.stateItems[index].id))
+                    self.publish()
+                    self.verifyPending(id: self.stateItems[index].id)
+                    restarted = true // verification owns completion now
+                    return
+                }
+                let dest = self.uniqueDestination(for: Self.sanitize(fileName))
                 try self.fileManager.moveItem(at: location, to: dest)
                 destination = dest
             } catch {
@@ -709,44 +851,52 @@ extension DownloadManager: URLSessionDownloadDelegate {
         guard let itemID, !restarted else { return }
         stateQueue.async {
             self.speedSamples[itemID] = nil
-            guard let index = self.items.firstIndex(where: { $0.id == itemID }) else { return }
+            guard let index = self.stateItems.firstIndex(where: { $0.id == itemID && $0.taskIdentifier == downloadTask.taskIdentifier }) else { return }
             if let destination {
-                self.items[index].fileName = destination.lastPathComponent
-                self.items[index].status = .completed
+                self.stateItems[index].fileName = destination.lastPathComponent
+                self.stateItems[index].status = .completed
                 let size = (try? self.fileManager.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?.int64Value
-                if let size { self.items[index].totalBytes = size }
-                self.items[index].bytesWritten = self.items[index].totalBytes
-                self.items[index].speed = nil
-                self.items[index].taskIdentifier = nil
+                if let size { self.stateItems[index].totalBytes = size }
+                self.stateItems[index].bytesWritten = self.stateItems[index].totalBytes
+                self.stateItems[index].speed = nil
+                self.stateItems[index].taskIdentifier = nil
                 try? self.fileManager.removeItem(at: self.resumeDataURL(for: itemID))
             } else {
-                self.items[index].status = .failed
-                self.items[index].errorMessage = moveError?.localizedDescription ?? "搬移檔案失敗"
+                self.stateItems[index].status = .failed
+                self.stateItems[index].taskIdentifier = nil
+                self.stateItems[index].speed = nil
+                self.stateItems[index].errorMessage = moveError?.localizedDescription ?? "搬移檔案失敗"
             }
             self.publish()
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let error else { return } // 成功的情況已在 didFinishDownloadingTo 處理
+        guard let error else { return }
         stateQueue.async {
             guard let index = self.itemIndex(for: task) else { return }
-            let id = self.items[index].id
+            let id = self.stateItems[index].id
             let nsError = error as NSError
-
-            // 不論是使用者暫停、斷網還是系統錯誤，有 resumeData 就存起來
-            if let resumeData = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data {
-                try? resumeData.write(to: self.resumeDataURL(for: id), options: .atomic)
+            try? self.fileManager.removeItem(at: self.resumeDataURL(for: id))
+            if let data = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data, !data.isEmpty {
+                try? data.write(to: self.resumeDataURL(for: id), options: .atomic)
             }
-
-            self.items[index].taskIdentifier = nil
-            self.items[index].speed = nil
+            self.stateItems[index].taskIdentifier = nil
+            self.stateItems[index].speed = nil
             self.speedSamples[id] = nil
-            if nsError.code == NSURLErrorCancelled {
-                self.items[index].status = .paused
+            if self.pauseRequested.remove(id) != nil || self.stateItems[index].status == .paused {
+                self.stateItems[index].status = .paused
+            } else if DownloadIntegrity.isTransient(nsError),
+                      (self.stateItems[index].retryCount ?? 0) < self.maxAutomaticRetries,
+                      self.hasResumeData(id) || self.stateItems[index].bytesWritten == 0 {
+                let retry = (self.stateItems[index].retryCount ?? 0) + 1
+                self.stateItems[index].retryCount = retry
+                self.startAttempt(index: index, allowRestart: false, delay: min(60, pow(2.0, Double(retry))))
+                return
             } else {
-                self.items[index].status = .failed
-                self.items[index].errorMessage = nsError.localizedDescription
+                self.stateItems[index].status = .failed
+                let advice = self.hasResumeData(id) ? "可續傳" : "無可用續傳資料，重試將從頭下載"
+                self.stateItems[index].errorMessage = "\(nsError.localizedDescription)；\(advice)"
             }
             self.publish()
         }
@@ -754,9 +904,11 @@ extension DownloadManager: URLSessionDownloadDelegate {
 
     func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
         // 所有背景事件都處理完了，通知系統可以把 App 再掛起 / 截圖
-        DispatchQueue.main.async {
-            self.backgroundCompletionHandler?()
-            self.backgroundCompletionHandler = nil
+        stateQueue.async {
+            DispatchQueue.main.async {
+                self.backgroundCompletionHandler?()
+                self.backgroundCompletionHandler = nil
+            }
         }
     }
 }

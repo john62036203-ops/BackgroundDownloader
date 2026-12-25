@@ -171,7 +171,7 @@ struct DownloadRow: View {
                 Image(systemName: "arrow.clockwise.circle.fill").font(.title2)
             }
             .buttonStyle(.plain)
-        case .completed:
+        case .completed, .verifying:
             EmptyView()
         }
     }
@@ -183,8 +183,9 @@ struct DownloadRow: View {
             let speed = item.speed.map { " · \(format(Int64($0)))/s" } ?? ""
             if item.totalBytes > 0 { return "下載中 \(Int(item.progress * 100))%\(speed)" }
             return item.bytesWritten > 0 ? "下載中（大小未知）\(speed)" : "連線中…"
-        case .paused: return "已暫停，可續傳"
-        case .failed: return "失敗：\(item.errorMessage ?? "未知錯誤")（點擊重試會續傳）"
+        case .paused: return item.errorMessage ?? "已暫停，可續傳"
+        case .verifying: return "正在檢查 ZIP \(Int(item.progress * 100))%（請保持 App 開啟）"
+        case .failed: return "失敗：\(item.errorMessage ?? "未知錯誤")（點擊重試）"
         case .completed: return "已完成"
         }
     }
