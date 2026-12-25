@@ -9,14 +9,40 @@ enum DownloadIntegrity {
         NSError(domain: "DownloadIntegrity", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
     static func isTransient(_ error: NSError) -> Bool {
+        if error.domain == NSPOSIXErrorDomain {
+            let transient: [POSIXErrorCode] = [.ECONNRESET, .ECONNABORTED, .ETIMEDOUT, .ENETDOWN, .ENETUNREACH, .EHOSTUNREACH, .EPIPE]
+            return transient.contains { Int($0.rawValue) == error.code }
+        }
         guard error.domain == NSURLErrorDomain else { return false }
         switch error.code {
         case NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost, NSURLErrorNotConnectedToInternet,
-             NSURLErrorCannotConnectToHost, NSURLErrorDNSLookupFailed, NSURLErrorCannotFindHost:
+             NSURLErrorCannotConnectToHost, NSURLErrorDNSLookupFailed, NSURLErrorCannotFindHost,
+             NSURLErrorBackgroundSessionWasDisconnected, NSURLErrorBackgroundSessionInUseByAnotherProcess,
+             NSURLErrorCannotLoadFromNetwork, NSURLErrorResourceUnavailable:
             return true
         default: return false
         }
     }
+
+    // Explicit user pause/remove is handled first by the manager. An unexpected
+    // system cancellation may carry a valid resume blob; don't require a manual
+    // tap in that situation. Avoid retrying malformed URLs, auth/TLS failures,
+    // disk errors or a large transfer without a resumable checkpoint.
+    static func shouldAutoRetry(_ error: NSError, hasResumeData: Bool,
+                                bytesWritten: Int64, attempts: Int, maxAttempts: Int,
+                                explicitlyPaused: Bool = false) -> Bool {
+        guard !explicitlyPaused, attempts < maxAttempts,
+              hasResumeData || bytesWritten == 0 else { return false }
+        if isTransient(error) { return true }
+        return hasResumeData && error.domain == NSURLErrorDomain &&
+               (error.code == NSURLErrorCancelled || error.code == NSURLErrorUnknown)
+    }
+
+    static func advancedBeyondRetryWatermark(bytes: Int64, watermark: Int64?) -> Bool {
+        guard let watermark, watermark >= 0, bytes > watermark else { return false }
+        return bytes - watermark >= 64 * 1024 * 1024
+    }
+
     static func checkLength(_ response: HTTPURLResponse?, actual: Int64) throws {
         guard let http = response else { throw problem("無 HTTP 回應") }
         guard (200..<300).contains(http.statusCode) else { throw problem("HTTP \(http.statusCode)") }

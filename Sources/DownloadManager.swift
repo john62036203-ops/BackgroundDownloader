@@ -23,6 +23,8 @@ struct DownloadItem: Identifiable, Codable, Equatable {
     /// 從內建瀏覽器攔截到的下載要帶的 header（Cookie、Referer、User-Agent）
     var headers: [String: String]?
     var retryCount: Int?
+    /// Highest confirmed progress when retry budget was last charged/reset.
+    var retryHighWaterBytes: Int64?
     var verificationProgress: Double?
 
     var progress: Double {
@@ -386,13 +388,14 @@ final class DownloadManager: NSObject, ObservableObject {
             try? fileManager.removeItem(at: pendingURL(for: item.id))
             stateItems[index].bytesWritten = 0
             stateItems[index].totalBytes = 0
+            stateItems[index].retryHighWaterBytes = nil
             task = session.downloadTask(with: request(for: item))
         }
         task.taskDescription = item.id.uuidString
         if delay > 0 { task.earliestBeginDate = Date().addingTimeInterval(delay) }
         stateItems[index].taskIdentifier = task.taskIdentifier
         stateItems[index].status = .downloading
-        stateItems[index].errorMessage = nil
+        stateItems[index].errorMessage = delay > 0 ? "連線中斷，自動重試 \(stateItems[index].retryCount ?? 0)/\(maxAutomaticRetries)" : nil
         stateItems[index].speed = nil
         speedSamples[item.id] = nil
         pauseRequested.remove(item.id)
@@ -721,6 +724,12 @@ extension DownloadManager: URLSessionDownloadDelegate {
             }
             if self.stateItems[index].status == .paused { return }
             self.stateItems[index].bytesWritten = max(0, totalBytesWritten)
+            self.stateItems[index].errorMessage = nil
+            if DownloadIntegrity.advancedBeyondRetryWatermark(bytes: totalBytesWritten, watermark: self.stateItems[index].retryHighWaterBytes) {
+                self.stateItems[index].retryCount = 0
+                self.stateItems[index].retryHighWaterBytes = totalBytesWritten
+                self.publish()
+            }
             if totalBytesExpectedToWrite > 0 { self.stateItems[index].totalBytes = totalBytesExpectedToWrite }
             self.stateItems[index].status = .downloading
             self.stateItems[index].taskIdentifier = downloadTask.taskIdentifier
@@ -886,17 +895,18 @@ extension DownloadManager: URLSessionDownloadDelegate {
             self.speedSamples[id] = nil
             if self.pauseRequested.remove(id) != nil || self.stateItems[index].status == .paused {
                 self.stateItems[index].status = .paused
-            } else if DownloadIntegrity.isTransient(nsError),
-                      (self.stateItems[index].retryCount ?? 0) < self.maxAutomaticRetries,
-                      self.hasResumeData(id) || self.stateItems[index].bytesWritten == 0 {
+            } else if DownloadIntegrity.shouldAutoRetry(nsError, hasResumeData: self.hasResumeData(id),
+                      bytesWritten: self.stateItems[index].bytesWritten,
+                      attempts: self.stateItems[index].retryCount ?? 0, maxAttempts: self.maxAutomaticRetries) {
                 let retry = (self.stateItems[index].retryCount ?? 0) + 1
                 self.stateItems[index].retryCount = retry
+                self.stateItems[index].retryHighWaterBytes = max(self.stateItems[index].retryHighWaterBytes ?? 0, self.stateItems[index].bytesWritten)
                 self.startAttempt(index: index, allowRestart: false, delay: min(60, pow(2.0, Double(retry))))
                 return
             } else {
                 self.stateItems[index].status = .failed
-                let advice = self.hasResumeData(id) ? "可續傳" : "無可用續傳資料，重試將從頭下載"
-                self.stateItems[index].errorMessage = "\(nsError.localizedDescription)；\(advice)"
+                let advice = self.hasResumeData(id) ? "可續傳；重試次數 \(self.stateItems[index].retryCount ?? 0)/\(self.maxAutomaticRetries)" : "無可用續傳資料，重試將從頭下載"
+                self.stateItems[index].errorMessage = "\(nsError.localizedDescription)（\(nsError.domain) \(nsError.code)）；\(advice)"
             }
             self.publish()
         }

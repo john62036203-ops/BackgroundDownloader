@@ -180,6 +180,7 @@ struct DownloadRow: View {
         switch item.status {
         case .queued: return "等待中"
         case .downloading:
+            if let retry = item.errorMessage { return retry }
             let speed = item.speed.map { " · \(format(Int64($0)))/s" } ?? ""
             if item.totalBytes > 0 { return "下載中 \(Int(item.progress * 100))%\(speed)" }
             return item.bytesWritten > 0 ? "下載中（大小未知）\(speed)" : "連線中…"
